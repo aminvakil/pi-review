@@ -173,7 +173,7 @@ function getLastAssistantSnapshot(ctx: ExtensionContext): AssistantSnapshot | nu
 function hasLoopFindings(messageText: string): boolean {
 	return messageText
 		.split(/\r?\n/)
-		.some((line) => /^\s*(?:(?:[-*+]|\d+[.)]|#{1,6})\s+)?(?:\*\*|__)?\[P[0-3]\](?:\*\*|__)?(?=\s|:|-)/i.test(line));
+		.some((line) => /^\s*(?:(?:[-*+]|\d+[.)]|#{1,6})\s+)?(?:\*\*|__)?\[P[0-2]\](?:\*\*|__)?(?=\s|:|-)/i.test(line));
 }
 
 async function waitForLoopTurn(
@@ -1524,7 +1524,7 @@ export default function reviewExtension(pi: ExtensionAPI) {
 
 		reviewLoopInProgress = true;
 		try {
-			ctx.ui.notify("Loop fixing enabled: reviewing and fixing until no findings remain.", "info");
+			ctx.ui.notify("Loop fixing enabled: reviewing and fixing until no P0-P2 findings remain.", "info");
 
 			for (let pass = 1; pass <= REVIEW_LOOP_MAX_ITERATIONS; pass++) {
 				const reviewBaselineId = getLastAssistantSnapshot(ctx)?.id;
@@ -1543,17 +1543,17 @@ export default function reviewExtension(pi: ExtensionAPI) {
 				if (!hasLoopFindings(reviewSnapshot.text)) {
 					const result = await executeEndReviewAction(ctx, "returnOnly", { notifySuccess: false });
 					if (result === "ok") {
-						ctx.ui.notify("Loop fixing complete: no findings remain.", "info");
+						ctx.ui.notify("Loop fixing complete: no P0-P2 findings remain.", "info");
 					}
 					return;
 				}
 
-				ctx.ui.notify(`Loop fixing pass ${pass}: findings found, returning to fix them...`, "info");
+				ctx.ui.notify(`Loop fixing pass ${pass}: P0-P2 findings found, returning to fix them...`, "info");
 				let fixBaselineId: string | undefined;
 				const result = await executeEndReviewAction(ctx, "returnAndFix", {
 					showSummaryLoader: ctx.mode === "tui",
 					notifySuccess: false,
-					fixPrompt: `${REVIEW_FIX_FINDINGS_PROMPT}\n\nLoop fixing is active. Address every P0-P3 finding before finishing this pass.`,
+					fixPrompt: `${REVIEW_FIX_FINDINGS_PROMPT}\n\nLoop fixing is active. Address every P0-P2 finding before finishing this pass.`,
 					beforeFixPrompt: () => {
 						fixBaselineId = getLastAssistantSnapshot(ctx)?.id;
 					},
