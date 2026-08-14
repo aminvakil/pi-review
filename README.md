@@ -40,7 +40,7 @@ It also supports custom shared instructions that are loaded from `REVIEW_GUIDELI
 /review branch main --loop
 ```
 
-Loop fixing handles every P0-P2 finding and stops when a review has no P0-P2 findings, or after 10 passes. P3 findings do not continue the loop. Commit review does not support `--loop`.
+With `/review`, choose a target and then select either a single review or loop fixing. The `--loop` flag selects loop fixing directly. Loop fixing handles every P0-P2 finding and stops when a review has no P0-P2 findings, or after 10 passes. P3 findings do not continue the loop. Commit review does not support loop fixing.
 
 When a review session is active, finish it with:
 

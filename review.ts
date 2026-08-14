@@ -1610,7 +1610,7 @@ export default function reviewExtension(pi: ExtensionAPI) {
 				return;
 			}
 			extraInstruction = parsed.extraInstruction?.trim() || undefined;
-			const loopFixing = parsed.loopFixing === true;
+			let loopFixing = parsed.loopFixing === true;
 
 			if (parsed.target) {
 				if (parsed.target.type === "pr") {
@@ -1637,6 +1637,15 @@ export default function reviewExtension(pi: ExtensionAPI) {
 				if (!target) {
 					ctx.ui.notify("Review cancelled", "info");
 					return;
+				}
+
+				if (fromSelector && !loopFixing && target.type !== "commit") {
+					const mode = await ctx.ui.select("Review mode:", ["Review only", "Review and fix in loop"]);
+					if (mode === undefined) {
+						ctx.ui.notify("Review cancelled", "info");
+						return;
+					}
+					loopFixing = mode === "Review and fix in loop";
 				}
 
 				if (loopFixing) {
