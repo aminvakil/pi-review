@@ -49,10 +49,14 @@ import { promises as fs } from "node:fs";
 let reviewOriginId: string | undefined = undefined;
 let endReviewInProgress = false;
 let reviewCustomInstructions: string | undefined = undefined;
+let reviewLoopInProgress = false;
 
 const REVIEW_STATE_TYPE = "review-session";
 const REVIEW_ANCHOR_TYPE = "review-anchor";
 const REVIEW_SETTINGS_TYPE = "review-settings";
+const REVIEW_LOOP_MAX_ITERATIONS = 10;
+const REVIEW_LOOP_START_TIMEOUT_MS = 15000;
+const REVIEW_LOOP_START_POLL_MS = 50;
 const GH_SETUP_INSTRUCTIONS =
 	"Install GitHub CLI (`gh`) from https://cli.github.com/ (macOS: `brew install gh`), then sign in with `gh auth login` and verify with `gh auth status`.";
 const GLAB_SETUP_INSTRUCTIONS =
@@ -141,6 +145,79 @@ function applyReviewSettings(ctx: ExtensionContext) {
 	reviewCustomInstructions = state.customInstructions?.trim() || undefined;
 }
 
+type AssistantSnapshot = {
+	id: string;
+	text: string;
+	stopReason?: string;
+};
+
+function getLastAssistantSnapshot(ctx: ExtensionContext): AssistantSnapshot | null {
+	const entries = ctx.sessionManager.getBranch();
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const entry = entries[i];
+		if (entry.type !== "message" || entry.message.role !== "assistant") {
+			continue;
+		}
+
+		const text = entry.message.content
+			.filter((part): part is { type: "text"; text: string } => part.type === "text")
+			.map((part) => part.text)
+			.join("\n")
+			.trim();
+		return { id: entry.id, text, stopReason: entry.message.stopReason };
+	}
+
+	return null;
+}
+
+function hasLoopFindings(messageText: string): boolean {
+	return messageText
+		.split(/\r?\n/)
+		.some((line) => /^\s*(?:(?:[-*+]|\d+[.)]|#{1,6})\s+)?(?:\*\*|__)?\[P[0-3]\](?:\*\*|__)?(?=\s|:|-)/i.test(line));
+}
+
+async function waitForLoopTurn(
+	ctx: ExtensionCommandContext,
+	previousAssistantId: string | undefined,
+	label: string,
+): Promise<AssistantSnapshot | null> {
+	const deadline = Date.now() + REVIEW_LOOP_START_TIMEOUT_MS;
+	while (Date.now() < deadline) {
+		const lastAssistantId = getLastAssistantSnapshot(ctx)?.id;
+		if (!ctx.isIdle() || ctx.hasPendingMessages() || (lastAssistantId && lastAssistantId !== previousAssistantId)) {
+			break;
+		}
+		await new Promise((resolve) => setTimeout(resolve, REVIEW_LOOP_START_POLL_MS));
+	}
+
+	const lastAssistantId = getLastAssistantSnapshot(ctx)?.id;
+	if (ctx.isIdle() && !ctx.hasPendingMessages() && (!lastAssistantId || lastAssistantId === previousAssistantId)) {
+		ctx.ui.notify(`Loop fixing stopped: ${label} did not start in time.`, "error");
+		return null;
+	}
+
+	await ctx.waitForIdle();
+	const snapshot = getLastAssistantSnapshot(ctx);
+	if (!snapshot || snapshot.id === previousAssistantId) {
+		ctx.ui.notify(`Loop fixing stopped: could not read the ${label} result.`, "warning");
+		return null;
+	}
+	if (snapshot.stopReason === "aborted") {
+		ctx.ui.notify(`Loop fixing stopped: ${label} was aborted.`, "warning");
+		return null;
+	}
+	if (snapshot.stopReason === "error") {
+		ctx.ui.notify(`Loop fixing stopped: ${label} failed with an error.`, "error");
+		return null;
+	}
+	if (snapshot.stopReason === "length") {
+		ctx.ui.notify(`Loop fixing stopped: ${label} output was truncated.`, "warning");
+		return null;
+	}
+
+	return snapshot;
+}
+
 // Review target types (matching Codex's approach)
 type ReviewTarget =
 	| { type: "uncommitted" }
@@ -152,6 +229,9 @@ type ReviewTarget =
 // Prompts (adapted from Codex)
 const UNCOMMITTED_PROMPT =
 	"Review the current code changes (staged, unstaged, and untracked files) and provide prioritized findings.";
+
+const LOCAL_CHANGES_REVIEW_INSTRUCTIONS =
+	"Also include local working-tree changes (staged, unstaged, and untracked files) from this branch so fixes from earlier loop passes are reviewed.";
 
 const BASE_BRANCH_PROMPT_WITH_MERGE_BASE =
 	"Review the code changes against the base branch '{baseBranch}'. The merge base commit for this comparison is {mergeBaseSha}. Run `git diff {mergeBaseSha}` to inspect the changes relative to {baseBranch}. Provide prioritized, actionable findings.";
@@ -556,7 +636,10 @@ async function getDefaultBranch(pi: ExtensionAPI): Promise<string> {
 async function buildReviewPrompt(
 	pi: ExtensionAPI,
 	target: ReviewTarget,
+	options?: { includeLocalChanges?: boolean },
 ): Promise<string> {
+	const includeLocalChanges = options?.includeLocalChanges === true;
+
 	switch (target.type) {
 		case "uncommitted":
 			return UNCOMMITTED_PROMPT;
@@ -566,7 +649,7 @@ async function buildReviewPrompt(
 			const basePrompt = mergeBase
 				? BASE_BRANCH_PROMPT_WITH_MERGE_BASE.replace(/{baseBranch}/g, target.branch).replace(/{mergeBaseSha}/g, mergeBase)
 				: BASE_BRANCH_PROMPT_FALLBACK.replace(/{branch}/g, target.branch);
-			return basePrompt;
+			return includeLocalChanges ? `${basePrompt} ${LOCAL_CHANGES_REVIEW_INSTRUCTIONS}` : basePrompt;
 		}
 
 		case "commit":
@@ -590,7 +673,7 @@ async function buildReviewPrompt(
 						.replace(/{prNumber}/g, String(target.prNumber))
 						.replace(/{title}/g, target.title)
 						.replace(/{baseBranch}/g, target.baseBranch);
-			return basePrompt;
+			return includeLocalChanges ? `${basePrompt} ${LOCAL_CHANGES_REVIEW_INSTRUCTIONS}` : basePrompt;
 		}
 
 		case "folder":
@@ -1194,7 +1277,7 @@ export default function reviewExtension(pi: ExtensionAPI) {
 		ctx: ExtensionCommandContext,
 		target: ReviewTarget,
 		useFreshSession: boolean,
-		options?: { extraInstruction?: string },
+		options?: { includeLocalChanges?: boolean; extraInstruction?: string },
 	): Promise<boolean> {
 		// Check if we're already in a review
 		if (reviewOriginId) {
@@ -1257,7 +1340,9 @@ export default function reviewExtension(pi: ExtensionAPI) {
 			pi.appendEntry(REVIEW_STATE_TYPE, { active: true, originId: lockedOriginId });
 		}
 
-		const prompt = await buildReviewPrompt(pi, target);
+		const prompt = await buildReviewPrompt(pi, target, {
+			includeLocalChanges: options?.includeLocalChanges === true,
+		});
 		const hint = getUserFacingHint(target);
 		const projectGuidelines = await loadProjectReviewGuidelines(ctx.cwd);
 
@@ -1291,6 +1376,7 @@ export default function reviewExtension(pi: ExtensionAPI) {
 	type ParsedReviewArgs = {
 		target: ReviewTarget | { type: "pr"; ref: string; defaultProvider: PullRequestProvider } | null;
 		extraInstruction?: string;
+		loopFixing?: boolean;
 		error?: string;
 	};
 
@@ -1345,9 +1431,15 @@ export default function reviewExtension(pi: ExtensionAPI) {
 		const rawParts = tokenizeArgs(args.trim());
 		const parts: string[] = [];
 		let extraInstruction: string | undefined;
+		let loopFixing = false;
 
 		for (let i = 0; i < rawParts.length; i++) {
 			const part = rawParts[i];
+			if (part === "--loop") {
+				loopFixing = true;
+				continue;
+			}
+
 			if (part === "--extra") {
 				const next = rawParts[i + 1];
 				if (!next) {
@@ -1367,49 +1459,49 @@ export default function reviewExtension(pi: ExtensionAPI) {
 		}
 
 		if (parts.length === 0) {
-			return { target: null, extraInstruction };
+			return { target: null, extraInstruction, loopFixing };
 		}
 
 		const subcommand = parts[0]?.toLowerCase();
 
 		switch (subcommand) {
 			case "uncommitted":
-				return { target: { type: "uncommitted" }, extraInstruction };
+				return { target: { type: "uncommitted" }, extraInstruction, loopFixing };
 
 			case "branch": {
 				const branch = parts[1];
-				if (!branch) return { target: null, extraInstruction };
-				return { target: { type: "baseBranch", branch }, extraInstruction };
+				if (!branch) return { target: null, extraInstruction, loopFixing };
+				return { target: { type: "baseBranch", branch }, extraInstruction, loopFixing };
 			}
 
 			case "commit": {
 				const sha = parts[1];
-				if (!sha) return { target: null, extraInstruction };
+				if (!sha) return { target: null, extraInstruction, loopFixing };
 				const title = parts.slice(2).join(" ") || undefined;
-				return { target: { type: "commit", sha, title }, extraInstruction };
+				return { target: { type: "commit", sha, title }, extraInstruction, loopFixing };
 			}
 
 
 			case "folder": {
 				const paths = parseReviewPaths(parts.slice(1).join(" "));
-				if (paths.length === 0) return { target: null, extraInstruction };
-				return { target: { type: "folder", paths }, extraInstruction };
+				if (paths.length === 0) return { target: null, extraInstruction, loopFixing };
+				return { target: { type: "folder", paths }, extraInstruction, loopFixing };
 			}
 
 			case "pr": {
 				const ref = parts[1];
-				if (!ref) return { target: null, extraInstruction };
-				return { target: { type: "pr", ref, defaultProvider: "github" }, extraInstruction };
+				if (!ref) return { target: null, extraInstruction, loopFixing };
+				return { target: { type: "pr", ref, defaultProvider: "github" }, extraInstruction, loopFixing };
 			}
 
 			case "mr": {
 				const ref = parts[1];
-				if (!ref) return { target: null, extraInstruction };
-				return { target: { type: "pr", ref, defaultProvider: "gitlab" }, extraInstruction };
+				if (!ref) return { target: null, extraInstruction, loopFixing };
+				return { target: { type: "pr", ref, defaultProvider: "gitlab" }, extraInstruction, loopFixing };
 			}
 
 			default:
-				return { target: null, extraInstruction };
+				return { target: null, extraInstruction, loopFixing };
 		}
 	}
 
@@ -1420,12 +1512,78 @@ export default function reviewExtension(pi: ExtensionAPI) {
 		return await resolvePullRequestTarget(ctx, ref, { defaultProvider });
 	}
 
+	async function runLoopFixingReview(
+		ctx: ExtensionCommandContext,
+		target: ReviewTarget,
+		extraInstruction?: string,
+	): Promise<void> {
+		if (reviewLoopInProgress) {
+			ctx.ui.notify("Loop fixing review is already running.", "warning");
+			return;
+		}
+
+		reviewLoopInProgress = true;
+		try {
+			ctx.ui.notify("Loop fixing enabled: reviewing and fixing until no findings remain.", "info");
+
+			for (let pass = 1; pass <= REVIEW_LOOP_MAX_ITERATIONS; pass++) {
+				const reviewBaselineId = getLastAssistantSnapshot(ctx)?.id;
+				const started = await executeReview(ctx, target, true, {
+					includeLocalChanges: true,
+					extraInstruction,
+				});
+				if (!started) {
+					ctx.ui.notify("Loop fixing stopped before starting the review pass.", "warning");
+					return;
+				}
+
+				const reviewSnapshot = await waitForLoopTurn(ctx, reviewBaselineId, "review pass");
+				if (!reviewSnapshot) return;
+
+				if (!hasLoopFindings(reviewSnapshot.text)) {
+					const result = await executeEndReviewAction(ctx, "returnOnly", { notifySuccess: false });
+					if (result === "ok") {
+						ctx.ui.notify("Loop fixing complete: no findings remain.", "info");
+					}
+					return;
+				}
+
+				ctx.ui.notify(`Loop fixing pass ${pass}: findings found, returning to fix them...`, "info");
+				let fixBaselineId: string | undefined;
+				const result = await executeEndReviewAction(ctx, "returnAndFix", {
+					showSummaryLoader: ctx.mode === "tui",
+					notifySuccess: false,
+					fixPrompt: `${REVIEW_FIX_FINDINGS_PROMPT}\n\nLoop fixing is active. Address every P0-P3 finding before finishing this pass.`,
+					beforeFixPrompt: () => {
+						fixBaselineId = getLastAssistantSnapshot(ctx)?.id;
+					},
+				});
+				if (result !== "ok") return;
+
+				const fixSnapshot = await waitForLoopTurn(ctx, fixBaselineId, "fix pass");
+				if (!fixSnapshot) return;
+			}
+
+			ctx.ui.notify(
+				`Loop fixing stopped after ${REVIEW_LOOP_MAX_ITERATIONS} passes (safety limit reached).`,
+				"warning",
+			);
+		} finally {
+			reviewLoopInProgress = false;
+		}
+	}
+
 	// Register the /review command
 	pi.registerCommand("review", {
 		description: "Review code changes (PR/MR, uncommitted, branch, commit, or folder)",
 		handler: async (args, ctx) => {
 			if (!ctx.hasUI) {
 				ctx.ui.notify("Review requires interactive mode", "error");
+				return;
+			}
+
+			if (reviewLoopInProgress) {
+				ctx.ui.notify("Loop fixing review is already running.", "warning");
 				return;
 			}
 
@@ -1452,6 +1610,7 @@ export default function reviewExtension(pi: ExtensionAPI) {
 				return;
 			}
 			extraInstruction = parsed.extraInstruction?.trim() || undefined;
+			const loopFixing = parsed.loopFixing === true;
 
 			if (parsed.target) {
 				if (parsed.target.type === "pr") {
@@ -1477,6 +1636,15 @@ export default function reviewExtension(pi: ExtensionAPI) {
 
 				if (!target) {
 					ctx.ui.notify("Review cancelled", "info");
+					return;
+				}
+
+				if (loopFixing) {
+					if (target.type === "commit") {
+						ctx.ui.notify("Loop fixing does not work with commit review.", "error");
+						return;
+					}
+					await runLoopFixingReview(ctx, target, extraInstruction);
 					return;
 				}
 
@@ -1572,6 +1740,8 @@ Instructions:
 	type EndReviewActionOptions = {
 		showSummaryLoader?: boolean;
 		notifySuccess?: boolean;
+		fixPrompt?: string;
+		beforeFixPrompt?: () => void;
 	};
 
 	function getActiveReviewOrigin(ctx: ExtensionContext): string | undefined {
@@ -1695,7 +1865,8 @@ Instructions:
 			return "ok";
 		}
 
-		pi.sendUserMessage(REVIEW_FIX_FINDINGS_PROMPT, { deliverAs: "followUp" });
+		options.beforeFixPrompt?.();
+		pi.sendUserMessage(options.fixPrompt ?? REVIEW_FIX_FINDINGS_PROMPT, { deliverAs: "followUp" });
 		if (notifySuccess) {
 			ctx.ui.notify("Review complete! Returned and queued a follow-up to fix findings.", "info");
 		}
@@ -1708,6 +1879,10 @@ Instructions:
 			return;
 		}
 
+		if (reviewLoopInProgress) {
+			ctx.ui.notify("Loop fixing review is running. Wait for it to finish.", "info");
+			return;
+		}
 
 		if (endReviewInProgress) {
 			ctx.ui.notify("/end-review is already running", "info");

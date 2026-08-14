@@ -18,6 +18,7 @@ pi install git:github.com/earendil-works/pi-review
 - Review a GitLab **merge request** (checks it out locally via `glab`)
 - Review one or more **folders/files** as a snapshot (not a diff)
 - Produce prioritized findings with a clear verdict and actionable follow-ups
+- Repeatedly review and fix findings with the optional `--loop` flag
 - It separates feedback to the agent from human callouts
 
 It also supports custom shared instructions that are loaded from `REVIEW_GUIDELINES.md`.
@@ -35,7 +36,11 @@ It also supports custom shared instructions that are loaded from `REVIEW_GUIDELI
 /review mr https://gitlab.com/owner/repo/-/merge_requests/520
 /review folder src docs
 /review branch main --extra "focus on performance and error handling"
+/review uncommitted --loop
+/review branch main --loop
 ```
+
+Loop fixing handles every P0-P3 finding and stops when a review has no findings, or after 10 passes. Commit review does not support `--loop`.
 
 When a review session is active, finish it with:
 
