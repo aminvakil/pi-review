@@ -722,6 +722,11 @@ type ReviewPresetValue =
 	| (typeof REVIEW_PRESETS)[number]["value"]
 	| typeof TOGGLE_CUSTOM_INSTRUCTIONS_VALUE;
 
+type ReviewSelection = {
+	target: ReviewTarget;
+	loopFixing?: boolean;
+};
+
 export default function reviewExtension(pi: ExtensionAPI) {
 	function persistReviewSettings() {
 		pi.appendEntry(REVIEW_SETTINGS_TYPE, {
@@ -878,10 +883,15 @@ export default function reviewExtension(pi: ExtensionAPI) {
 		return "commit";
 	}
 
+	async function selectReviewMode(ctx: ExtensionContext): Promise<boolean | undefined> {
+		const mode = await ctx.ui.select("Review mode:", ["Review only", "Review and fix in loop"]);
+		return mode === undefined ? undefined : mode === "Review and fix in loop";
+	}
+
 	/**
 	 * Show the review preset selector
 	 */
-	async function showReviewSelector(ctx: ExtensionContext): Promise<ReviewTarget | null> {
+	async function showReviewSelector(ctx: ExtensionContext, loopFixing: boolean): Promise<ReviewSelection | null> {
 		// Determine smart default (but keep the list order stable)
 		const smartDefault = await getSmartDefault();
 		const presetItems: SelectItem[] = REVIEW_PRESETS.map((preset) => ({
@@ -973,29 +983,38 @@ export default function reviewExtension(pi: ExtensionAPI) {
 			// Handle each preset type
 			switch (result) {
 				case "uncommitted":
-					return { type: "uncommitted" };
+					return { target: { type: "uncommitted" } };
 
 				case "baseBranch": {
 					const target = await showBranchSelector(ctx);
-					if (target) return target;
+					if (target) return { target };
 					break;
 				}
 
 				case "commit": {
 					const target = await showCommitSelector(ctx);
-					if (target) return target;
+					if (target) return { target };
 					break;
 				}
 
 				case "folder": {
 					const target = await showFolderInput(ctx);
-					if (target) return target;
+					if (target) return { target };
 					break;
 				}
 
 				case "pullRequest": {
-					const target = await showPrInput(ctx);
-					if (target) return target;
+					const prRef = await showPrInput(ctx);
+					if (!prRef) break;
+
+					let selectedLoopFixing: boolean | undefined;
+					if (!loopFixing) {
+						selectedLoopFixing = await selectReviewMode(ctx);
+						if (selectedLoopFixing === undefined) return null;
+					}
+
+					const target = await resolvePullRequestTarget(ctx, prRef, { skipInitialPendingChangesCheck: true });
+					if (target) return { target, loopFixing: selectedLoopFixing };
 					break;
 				}
 
@@ -1250,9 +1269,9 @@ export default function reviewExtension(pi: ExtensionAPI) {
 	}
 
 	/**
-	 * Show PR input and handle checkout
+	 * Show PR input
 	 */
-	async function showPrInput(ctx: ExtensionContext): Promise<ReviewTarget | null> {
+	async function showPrInput(ctx: ExtensionContext): Promise<string | null> {
 		// First check for pending changes that would prevent branch switching
 		if (await hasPendingChanges(pi)) {
 			ctx.ui.notify(PR_CHECKOUT_BLOCKED_BY_PENDING_CHANGES_MESSAGE, "error");
@@ -1267,7 +1286,7 @@ export default function reviewExtension(pi: ExtensionAPI) {
 
 		if (!prRef?.trim()) return null;
 
-		return await resolvePullRequestTarget(ctx, prRef, { skipInitialPendingChangesCheck: true });
+		return prRef.trim();
 	}
 
 	/**
@@ -1631,7 +1650,11 @@ export default function reviewExtension(pi: ExtensionAPI) {
 
 			while (true) {
 				if (!target && fromSelector) {
-					target = await showReviewSelector(ctx);
+					const selection = await showReviewSelector(ctx, loopFixing);
+					target = selection?.target ?? null;
+					if (selection?.loopFixing !== undefined) {
+						loopFixing = selection.loopFixing;
+					}
 				}
 
 				if (!target) {
@@ -1639,13 +1662,13 @@ export default function reviewExtension(pi: ExtensionAPI) {
 					return;
 				}
 
-				if (fromSelector && !loopFixing && target.type !== "commit") {
-					const mode = await ctx.ui.select("Review mode:", ["Review only", "Review and fix in loop"]);
-					if (mode === undefined) {
+				if (fromSelector && !loopFixing && target.type !== "commit" && target.type !== "pullRequest") {
+					const selectedLoopFixing = await selectReviewMode(ctx);
+					if (selectedLoopFixing === undefined) {
 						ctx.ui.notify("Review cancelled", "info");
 						return;
 					}
-					loopFixing = mode === "Review and fix in loop";
+					loopFixing = selectedLoopFixing;
 				}
 
 				if (loopFixing) {
